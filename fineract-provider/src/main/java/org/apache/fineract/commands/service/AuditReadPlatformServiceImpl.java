@@ -21,8 +21,12 @@ package org.apache.fineract.commands.service;
 import com.google.common.reflect.TypeToken;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.querydsl.core.BooleanBuilder;
 import com.querydsl.core.Tuple;
 import com.querydsl.core.types.Expression;
+import com.querydsl.core.types.dsl.CaseBuilder;
+import com.querydsl.core.types.dsl.Expressions;
+import com.querydsl.core.types.dsl.StringPath;
 import com.querydsl.sql.SQLQuery;
 import com.querydsl.sql.SQLQueryFactory;
 import java.lang.reflect.Type;
@@ -75,12 +79,16 @@ import org.apache.fineract.portfolio.savings.service.DepositProductReadPlatformS
 import org.apache.fineract.portfolio.savings.service.SavingsEnumerations;
 import org.apache.fineract.portfolio.savings.service.SavingsProductReadPlatformService;
 import org.apache.fineract.query.QMAppuser;
+import org.apache.fineract.query.QMAppuserRole;
 import org.apache.fineract.query.QMClient;
 import org.apache.fineract.query.QMGroup;
 import org.apache.fineract.query.QMGroupLevel;
 import org.apache.fineract.query.QMLoan;
 import org.apache.fineract.query.QMOffice;
+import org.apache.fineract.query.QMPermission;
 import org.apache.fineract.query.QMPortfolioCommandSource;
+import org.apache.fineract.query.QMRole;
+import org.apache.fineract.query.QMRolePermission;
 import org.apache.fineract.query.QMSavingsAccount;
 import org.apache.fineract.query.QREnumValue;
 import org.apache.fineract.useradministration.data.AppUserData;
@@ -113,6 +121,11 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
     private static final QMSavingsAccount SAVINGS_ACCOUNT = new QMSavingsAccount("s");
     private static final QREnumValue PROCESSING_RESULT = new QREnumValue("ev");
     private static final QMOffice SCOPE_OFFICE = new QMOffice("o2");
+    private static final QMPermission PERMISSION = new QMPermission("p");
+    private static final QMRolePermission ROLE_PERMISSION = new QMRolePermission("rp");
+    private static final QMRole ROLE = new QMRole("r");
+    private static final QMAppuserRole USER_ROLE = new QMAppuserRole("ur");
+    private static final StringPath CLASSIFIER = Expressions.stringPath("classifier");
 
     private static final Expression<Long> RESOURCE_ID = AuditColumns.returned(AUD, AUD.resultResourceId, AUD.resourceId);
     private static final Expression<Long> SUBRESOURCE_ID = AuditColumns.returned(AUD, AUD.resultSubresourceId, AUD.subresourceId);
@@ -598,6 +611,7 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
     }
 
     @Override
+    @Transactional(readOnly = true)
     public AuditSearchData retrieveSearchTemplate(final String useType) {
 
         if (!(useType.equals("audit") || useType.equals("makerchecker"))) {
@@ -616,12 +630,7 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
         final ActionNamesMapper mapper = new ActionNamesMapper();
         final List<String> actionNames = this.jdbcTemplate.query(sql, mapper); // NOSONAR
 
-        sql = " select distinct(entity_name) as entityName, CASE WHEN " + sqlGenerator.escape("grouping")
-                + " = 'datatable' THEN 'ZZZ' ELSE entity_name END as classifier " + " from m_permission p ";
-        sql += makercheckerCapabilityOnly(useType, currentUser);
-        sql += " order by classifier, entity_name";
-        final EntityNamesMapper mapper2 = new EntityNamesMapper();
-        final List<String> entityNames = this.jdbcTemplate.query(sql, mapper2); // NOSONAR
+        final List<String> entityNames = retrieveEntityNames(useType, currentUser);
 
         Collection<ProcessingResultLookup> processingResults = null;
         if (useType.equals("audit")) {
@@ -714,14 +723,35 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
         }
     }
 
+    /**
+     * Entity names for the search template. Datatable permissions sort after the others; within each group the names
+     * are in alphabetical order.
+     */
+    private List<String> retrieveEntityNames(final String useType, final AppUser currentUser) {
+        final SQLQuery<Tuple> query = this.queryFactory.select(PERMISSION.entityName,
+                new CaseBuilder().when(PERMISSION.grouping.eq("datatable")).then("ZZZ").otherwise(PERMISSION.entityName).as(CLASSIFIER))
+                .distinct().from(PERMISSION);
+        final BooleanBuilder where = new BooleanBuilder(PERMISSION.actionName.isNotNull().and(PERMISSION.actionName.ne("READ")));
+        if (isLimitedChecker(useType, currentUser)) {
+            query.join(ROLE_PERMISSION).on(ROLE_PERMISSION.permissionId.eq(PERMISSION.id)).join(ROLE).on(ROLE.id.eq(ROLE_PERMISSION.roleId))
+                    .join(USER_ROLE).on(USER_ROLE.roleId.eq(ROLE.id).and(USER_ROLE.appuserId.eq(currentUser.getId())));
+            where.and(PERMISSION.code.endsWith("_CHECKER"));
+        }
+        return query.where(where).orderBy(CLASSIFIER.asc(), PERMISSION.entityName.asc()).fetch().stream()
+                .map(row -> row.get(PERMISSION.entityName)).toList();
+    }
+
+    /**
+     * A maker-checker search by a user who is neither a super user nor a checker super user only sees the permissions
+     * that one of the user's roles grants as checker permissions.
+     */
+    private static boolean isLimitedChecker(final String useType, final AppUser currentUser) {
+        return useType.equals("makerchecker") && currentUser.hasNotPermissionForAnyOf("ALL_FUNCTIONS", "CHECKER_SUPER_USER");
+    }
+
     private String makercheckerCapabilityOnly(final String useType, final AppUser currentUser) {
         String sql = "";
-        Boolean isLimitedChecker = false;
-        if (useType.equals("makerchecker")) {
-            if (currentUser.hasNotPermissionForAnyOf("ALL_FUNCTIONS", "CHECKER_SUPER_USER")) {
-                isLimitedChecker = true;
-            }
-        }
+        final boolean isLimitedChecker = isLimitedChecker(useType, currentUser);
 
         if (isLimitedChecker) {
             sql += " join m_role_permission rp on rp.permission_id = p.id" + " join m_role r on r.id = rp.role_id "
@@ -741,15 +771,6 @@ public class AuditReadPlatformServiceImpl implements AuditReadPlatformService {
         public String mapRow(final ResultSet rs, @SuppressWarnings("unused") final int rowNum) throws SQLException {
 
             return rs.getString("actionName");
-        }
-
-    }
-
-    private static final class EntityNamesMapper implements RowMapper<String> {
-
-        @Override
-        public String mapRow(final ResultSet rs, @SuppressWarnings("unused") final int rowNum) throws SQLException {
-            return rs.getString("entityName");
         }
 
     }
