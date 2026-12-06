@@ -18,6 +18,8 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
+      - name: Fetch upstream tags for the version
+        run: git fetch --quiet --tags https://github.com/apache/fineract.git
       - uses: actions/setup-java@v4
         with:
           java-version: '25'
